@@ -1,0 +1,50 @@
+# Pulumi Neo (`pulumi neo`) — the Pulumi Neo agent running in the terminal.
+# String anchors verified against pulumi/pulumi pkg/cmd/pulumi/neo/tui.go @ v3.244.0.
+# The TUI sets no OSC window title, so detection keys on screen text only.
+id = "neo"
+version = "2026.07.06.1"
+min_engine_version = 2
+updated_at = "2026-07-06T00:00:00Z"
+aliases = ["pulumi-neo", "neo-cli"]
+
+# BLOCKED — Neo paused for the user to approve/deny a tool call or a `pulumi up`
+# deploy, to approve an exit-plan, or to answer a question. During an approval
+# the busy spinner is OFF and the IDLE footer is shown, so we key on the live
+# prompt line rendered above the input bar (tui.go:1016/1020/1023), NOT the
+# footer. We deliberately avoid the "⚠ Approval required" / "⏺ Proposed plan" /
+# "◆ Question" headers because those are committed to scrollback and persist
+# after the prompt resolves, which would produce a false blocked state.
+[[rules]]
+id = "approval_prompt"
+state = "blocked"
+priority = 950
+region = "bottom_non_empty_lines(6)"
+visible_blocker = true
+any = [
+  { contains = ["[y to approve / reason to deny]"] },
+  { contains = ["your answer:"] },
+]
+
+# WORKING — Neo is thinking or running tools. Footer at tui.go:1077.
+[[rules]]
+id = "footer_working"
+state = "working"
+priority = 800
+region = "bottom_non_empty_lines(3)"
+visible_working = true
+contains = ["agent is working"]
+
+# IDLE — the input prompt is awaiting a message. Footer at tui.go:1074-1075.
+# The `not` guard keeps an approval prompt (which shows the idle footer) from
+# reading as idle; the higher-priority blocked rule is the primary guarantee.
+[[rules]]
+id = "footer_idle"
+state = "idle"
+priority = 100
+region = "bottom_non_empty_lines(3)"
+visible_idle = true
+contains = ["enter to send"]
+not = [
+  { contains = ["[y to approve / reason to deny]"] },
+  { contains = ["your answer:"] },
+]

@@ -200,6 +200,7 @@ automatic detection works out of the box. process name matching plus terminal ou
 | [github copilot cli](https://github.com/features/copilot) | ✓ | ✓ | ✓ |
 | [qodercli](https://qoder.com/cli) | ✓ | ✓ | ✓ |
 | [kiro cli](https://kiro.dev/docs/cli/) | ✓ | ✓ | — |
+| [pulumi neo](https://www.pulumi.com/docs/ai/) | ✓ | ✓ | ✓ |
 
 detected but not fully tested: gemini cli, cline.
 

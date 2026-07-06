@@ -61,10 +61,11 @@ pub enum Agent {
     Hermes,
     Kilo,
     Qodercli,
+    Neo,
 }
 
 impl Agent {
-    pub const SCREEN_MANIFEST_AGENTS: [Self; 18] = [
+    pub const SCREEN_MANIFEST_AGENTS: [Self; 19] = [
         Self::Pi,
         Self::Claude,
         Self::Codex,
@@ -83,6 +84,7 @@ impl Agent {
         Self::Hermes,
         Self::Kilo,
         Self::Qodercli,
+        Self::Neo,
     ];
 }
 
@@ -108,6 +110,7 @@ pub fn agent_label(agent: Agent) -> &'static str {
         Agent::Hermes => "hermes",
         Agent::Kilo => "kilo",
         Agent::Qodercli => "qodercli",
+        Agent::Neo => "neo",
     }
 }
 
@@ -134,6 +137,7 @@ pub fn parse_agent_label(agent: &str) -> Option<Agent> {
         "hermes" | "hermes-agent" => Some(Agent::Hermes),
         "kilo" | "kilo-code" | "kilo code" => Some(Agent::Kilo),
         "qodercli" | "qoderclicn" | "qoder" | "qodercn" => Some(Agent::Qodercli),
+        "neo" | "neo-cli" | "pulumi-neo" => Some(Agent::Neo),
         _ => None,
     }
 }
@@ -164,6 +168,9 @@ pub fn identify_agent(process_name: &str) -> Option<Agent> {
         "hermes" | "hermes-agent" => Some(Agent::Hermes),
         "kilo" | "kilo-code" | "kilo code" => Some(Agent::Kilo),
         "qodercli" | "qoderclicn" | "qoder" | "qodercn" => Some(Agent::Qodercli),
+        // `pulumi neo` resolves to this label via subcommand detection; a bare
+        // `neo`/`neo-cli` binary would also count.
+        "neo" | "neo-cli" => Some(Agent::Neo),
         _ => None,
     }
 }
@@ -290,6 +297,17 @@ fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> Stri
         }
     }
 
+    // Some agents ship as a subcommand of a shared binary (e.g. `pulumi neo`),
+    // where the binary basename alone is ambiguous with non-agent commands
+    // (`pulumi up`). Resolve those before the plain basename match.
+    if let Some(subcommand_agent) = subcommand_agent_name(
+        effective,
+        process.argv.as_deref(),
+        process.cmdline.as_deref(),
+    ) {
+        return subcommand_agent;
+    }
+
     if identify_agent(effective).is_some() {
         return effective.to_string();
     }
@@ -301,6 +319,76 @@ fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> Stri
     }
 
     effective.to_string()
+}
+
+/// Shared multi-purpose binaries whose agent identity depends on a subcommand.
+/// `(binary basename, subcommand token, agent)`. `pulumi neo` launches the
+/// Pulumi Neo agent; `pulumi up`/`pulumi preview` are ordinary CLI commands.
+const SUBCOMMAND_AGENTS: &[(&str, &str, Agent)] = &[("pulumi", "neo", Agent::Neo)];
+
+/// Recognize an agent launched as a subcommand of a shared binary (e.g.
+/// `pulumi neo`). Returns the canonical agent label, or `None` when the
+/// binary/subcommand pair is not a known agent.
+fn subcommand_agent_name(
+    binary: &str,
+    argv: Option<&[String]>,
+    cmdline: Option<&str>,
+) -> Option<String> {
+    let bin = normalized_agent_lookup_name(path_basename(binary));
+    if !SUBCOMMAND_AGENTS
+        .iter()
+        .any(|(candidate, _, _)| *candidate == bin)
+    {
+        return None;
+    }
+
+    let sub = first_subcommand_token(argv, cmdline)?;
+    let sub = normalized_agent_lookup_name(path_basename(&sub));
+    SUBCOMMAND_AGENTS
+        .iter()
+        .find(|(candidate, subcommand, _)| *candidate == bin && *subcommand == sub)
+        .map(|(_, _, agent)| agent_label(*agent).to_string())
+}
+
+/// The first positional argument after argv[0] — the CLI subcommand. Prefers the
+/// structured argv (populated on macOS and Linux) and falls back to the raw
+/// cmdline. Skips leading flags, including a value consumed by a known
+/// value-taking pulumi global flag such as `--cwd DIR`.
+fn first_subcommand_token(argv: Option<&[String]>, cmdline: Option<&str>) -> Option<String> {
+    let from_cmdline: Vec<String>;
+    let tokens: &[String] = match argv {
+        Some(argv) => argv,
+        None => {
+            from_cmdline = cmdline?
+                .split_whitespace()
+                .map(|token| token.trim_matches(|c| matches!(c, '"' | '\'')).to_string())
+                .collect();
+            from_cmdline.as_slice()
+        }
+    };
+
+    let mut rest = tokens.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        if arg.starts_with('-') {
+            // `--flag=value` is self-contained; a bare value-taking flag consumes
+            // the following token, which is therefore not the subcommand.
+            if !arg.contains('=') && pulumi_global_flag_takes_value(arg) {
+                rest.next();
+            }
+            continue;
+        }
+        return Some(arg.clone());
+    }
+    None
+}
+
+/// Pulumi persistent/global flags that take a separate value token, so the token
+/// after them is not the subcommand (e.g. `pulumi --cwd /repo neo`).
+fn pulumi_global_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--color" | "--cwd" | "--profiling" | "--tracing" | "--memprofilerate" | "-v" | "--verbose"
+    )
 }
 
 fn wrapped_agent_name_from_runtime_argv(runtime: &str, argv: Option<&[String]>) -> Option<String> {
@@ -642,6 +730,8 @@ mod tests {
         assert_eq!(identify_agent("hermes-agent"), Some(Agent::Hermes));
         assert_eq!(identify_agent("kilo"), Some(Agent::Kilo));
         assert_eq!(identify_agent("kilo-code"), Some(Agent::Kilo));
+        assert_eq!(identify_agent("neo"), Some(Agent::Neo));
+        assert_eq!(identify_agent("neo-cli"), Some(Agent::Neo));
     }
 
     #[test]
@@ -667,6 +757,9 @@ mod tests {
         assert_eq!(parse_agent_label("grok-build"), Some(Agent::Grok));
         assert_eq!(parse_agent_label("hermes-agent"), Some(Agent::Hermes));
         assert_eq!(parse_agent_label("kilo-code"), Some(Agent::Kilo));
+        assert_eq!(parse_agent_label("neo"), Some(Agent::Neo));
+        assert_eq!(parse_agent_label("neo-cli"), Some(Agent::Neo));
+        assert_eq!(parse_agent_label("pulumi-neo"), Some(Agent::Neo));
     }
 
     #[test]
@@ -682,6 +775,7 @@ mod tests {
         assert_eq!(agent_label(Agent::Grok), "grok");
         assert_eq!(agent_label(Agent::Hermes), "hermes");
         assert_eq!(agent_label(Agent::Kilo), "kilo");
+        assert_eq!(agent_label(Agent::Neo), "neo");
     }
 
     #[test]
@@ -707,6 +801,58 @@ mod tests {
         assert_eq!(identify_agent("CLAUDE"), Some(Agent::Claude));
         assert_eq!(identify_agent("Codex"), Some(Agent::Codex));
         assert_eq!(identify_agent("Devin"), Some(Agent::Devin));
+    }
+
+    #[test]
+    fn identify_agent_in_job_detects_pulumi_neo_subcommand() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 7,
+            processes: vec![foreground_process(7, "pulumi", &["pulumi", "neo"])],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Neo, "neo".to_string()))
+        );
+    }
+
+    #[test]
+    fn identify_agent_in_job_detects_pulumi_neo_with_prompt_and_global_flag() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 7,
+            processes: vec![foreground_process(
+                7,
+                "pulumi",
+                &[
+                    "/opt/homebrew/bin/pulumi",
+                    "--cwd",
+                    "/repo",
+                    "neo",
+                    "what's in this stack?",
+                ],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Neo, "neo".to_string()))
+        );
+    }
+
+    #[test]
+    fn other_pulumi_subcommands_are_not_agents() {
+        for sub in ["up", "preview", "destroy", "refresh"] {
+            let job = crate::platform::ForegroundJob {
+                process_group_id: 7,
+                processes: vec![foreground_process(7, "pulumi", &["pulumi", sub])],
+            };
+
+            assert_eq!(
+                identify_agent_in_job(&job),
+                None,
+                "`pulumi {sub}` must not be detected as an agent"
+            );
+        }
     }
 
     #[test]
