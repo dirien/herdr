@@ -168,9 +168,10 @@ pub fn identify_agent(process_name: &str) -> Option<Agent> {
         "hermes" | "hermes-agent" => Some(Agent::Hermes),
         "kilo" | "kilo-code" | "kilo code" => Some(Agent::Kilo),
         "qodercli" | "qoderclicn" | "qoder" | "qodercn" => Some(Agent::Qodercli),
-        // `pulumi neo` resolves to this label via subcommand detection; a bare
-        // `neo`/`neo-cli` binary would also count.
-        "neo" | "neo-cli" => Some(Agent::Neo),
+        // Neo is only ever launched as `pulumi neo`; the subcommand hook emits
+        // the "pulumi-neo" sentinel (no real binary uses it). A bare `neo` or
+        // `neo-cli` process must not be misdetected as Pulumi Neo.
+        "pulumi-neo" => Some(Agent::Neo),
         _ => None,
     }
 }
@@ -347,7 +348,10 @@ fn subcommand_agent_name(
     SUBCOMMAND_AGENTS
         .iter()
         .find(|(candidate, subcommand, _)| *candidate == bin && *subcommand == sub)
-        .map(|(_, _, agent)| agent_label(*agent).to_string())
+        // Emit a "<binary>-<agent>" sentinel (e.g. "pulumi-neo") rather than the
+        // bare agent label, so only this subcommand path resolves to the agent;
+        // a process literally named `neo` does not.
+        .map(|(_, _, agent)| format!("{bin}-{}", agent_label(*agent)))
 }
 
 /// The first positional argument after argv[0] — the CLI subcommand. Prefers the
@@ -383,11 +387,21 @@ fn first_subcommand_token(argv: Option<&[String]>, cmdline: Option<&str>) -> Opt
 }
 
 /// Pulumi persistent/global flags that take a separate value token, so the token
-/// after them is not the subcommand (e.g. `pulumi --cwd /repo neo`).
+/// after them is not the subcommand (e.g. `pulumi --cwd /repo neo`). Mirrors the
+/// value-taking global flags in pulumi/pulumi pkg/cmd/pulumi/pulumi.go @ v3.244.0.
 fn pulumi_global_flag_takes_value(flag: &str) -> bool {
     matches!(
         flag,
-        "--color" | "--cwd" | "--profiling" | "--tracing" | "--memprofilerate" | "-v" | "--verbose"
+        "--color"
+            | "--cwd"
+            | "-C"
+            | "--tracing"
+            | "--otel-traces"
+            | "--profiling"
+            | "--memprofilerate"
+            | "--verbose"
+            | "-v"
+            | "--tracing-header"
     )
 }
 
@@ -730,8 +744,11 @@ mod tests {
         assert_eq!(identify_agent("hermes-agent"), Some(Agent::Hermes));
         assert_eq!(identify_agent("kilo"), Some(Agent::Kilo));
         assert_eq!(identify_agent("kilo-code"), Some(Agent::Kilo));
-        assert_eq!(identify_agent("neo"), Some(Agent::Neo));
-        assert_eq!(identify_agent("neo-cli"), Some(Agent::Neo));
+        // Neo is reachable only via the `pulumi neo` subcommand sentinel; a bare
+        // `neo`/`neo-cli` binary is intentionally not detected.
+        assert_eq!(identify_agent("pulumi-neo"), Some(Agent::Neo));
+        assert_eq!(identify_agent("neo"), None);
+        assert_eq!(identify_agent("neo-cli"), None);
     }
 
     #[test]
@@ -812,7 +829,7 @@ mod tests {
 
         assert_eq!(
             identify_agent_in_job(&job),
-            Some((Agent::Neo, "neo".to_string()))
+            Some((Agent::Neo, "pulumi-neo".to_string()))
         );
     }
 
@@ -835,8 +852,87 @@ mod tests {
 
         assert_eq!(
             identify_agent_in_job(&job),
-            Some((Agent::Neo, "neo".to_string()))
+            Some((Agent::Neo, "pulumi-neo".to_string()))
         );
+    }
+
+    #[test]
+    fn bare_neo_binaries_are_not_pulumi_neo() {
+        for name in ["neo", "neo-cli"] {
+            let job = crate::platform::ForegroundJob {
+                process_group_id: 7,
+                processes: vec![foreground_process(7, name, &[name])],
+            };
+
+            assert_eq!(
+                identify_agent_in_job(&job),
+                None,
+                "a bare `{name}` process must not be detected as Pulumi Neo"
+            );
+        }
+    }
+
+    #[test]
+    fn identify_agent_in_job_detects_pulumi_neo_with_short_cwd_flag() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 7,
+            processes: vec![foreground_process(
+                7,
+                "pulumi",
+                &["pulumi", "-C", "/repo", "neo"],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Neo, "pulumi-neo".to_string()))
+        );
+    }
+
+    #[test]
+    fn identify_agent_in_job_detects_pulumi_neo_with_otel_traces_flag() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 7,
+            processes: vec![foreground_process(
+                7,
+                "pulumi",
+                &["pulumi", "--otel-traces", "file:///tmp/trace", "neo"],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Neo, "pulumi-neo".to_string()))
+        );
+    }
+
+    #[test]
+    fn identify_agent_in_job_detects_windows_pulumi_exe_neo() {
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 7,
+            processes: vec![foreground_process(7, "pulumi.exe", &["pulumi.exe", "neo"])],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job),
+            Some((Agent::Neo, "pulumi-neo".to_string()))
+        );
+    }
+
+    #[test]
+    fn pulumi_with_cwd_named_neo_is_not_the_agent() {
+        // `pulumi -C neo up` runs `up` in a directory called `neo`; the `neo`
+        // token is the value of -C, not the subcommand.
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 7,
+            processes: vec![foreground_process(
+                7,
+                "pulumi",
+                &["pulumi", "-C", "neo", "up"],
+            )],
+        };
+
+        assert_eq!(identify_agent_in_job(&job), None);
     }
 
     #[test]

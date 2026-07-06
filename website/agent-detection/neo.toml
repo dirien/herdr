@@ -1,49 +1,71 @@
 # Pulumi Neo (`pulumi neo`) — the Pulumi Neo agent running in the terminal.
-# String anchors verified against pulumi/pulumi pkg/cmd/pulumi/neo/tui.go @ v3.244.0.
+# String anchors verified against pulumi/pulumi pkg/cmd/pulumi/neo/ @ v3.244.0.
 # The TUI sets no OSC window title, so detection keys on screen text only.
 id = "neo"
-version = "2026.07.06.1"
+version = "2026.07.06.2"
 min_engine_version = 2
 updated_at = "2026-07-06T00:00:00Z"
 aliases = ["pulumi-neo", "neo-cli"]
 
+# TOOL-DETAILS OVERLAY (Ctrl+O) — a full-frame alt-screen overlay that suspends
+# the inline frame (tui.go:1061-1067), so the normal footer and any approval
+# prompt are not drawn. It can be opened over the working or blocked state
+# (tui.go:627-631). Without this rule nothing matches and the engine falls back
+# to idle, masking the real state — so hold the prior state instead. Hint string:
+# pkg/cmd/pulumi/neo/tui_overlay.go:29.
+[[rules]]
+id = "tool_details_overlay"
+state = "unknown"
+priority = 1000
+region = "bottom_non_empty_lines(3)"
+skip_state_update = true
+any = [
+  { contains = ["ctrl+o or esc to close"] },
+  { contains = ["pgup/pgdn to scroll"] },
+  { contains = ["home/end for top/bottom"] },
+]
+
 # BLOCKED — Neo paused for the user to approve/deny a tool call or a `pulumi up`
-# deploy, to approve an exit-plan, or to answer a question. During an approval
-# the busy spinner is OFF and the IDLE footer is shown, so we key on the live
-# prompt line rendered above the input bar (tui.go:1016/1020/1023), NOT the
-# footer. We deliberately avoid the "⚠ Approval required" / "⏺ Proposed plan" /
-# "◆ Question" headers because those are committed to scrollback and persist
-# after the prompt resolves, which would produce a false blocked state.
+# deploy, to approve an exit-plan, or to answer a question. During an approval the
+# busy spinner is OFF and the IDLE footer is shown, so we key on the live prompt
+# line rendered above the input bar (tui.go:1016/1020/1023). We match over
+# whole_recent, not a bottom window, because a multi-line answer grows the input
+# box and can push the prompt line above the last few rows. The prompt text lives
+# only in the live view (cleared by clearPendingPrompt on resolve), and the
+# committed "Approval required"/"Proposed plan"/"Question" headers carry none of
+# these strings, so there is no stale false-blocked after the user answers.
 [[rules]]
 id = "approval_prompt"
 state = "blocked"
 priority = 950
-region = "bottom_non_empty_lines(6)"
+region = "whole_recent"
 visible_blocker = true
 any = [
   { contains = ["[y to approve / reason to deny]"] },
   { contains = ["your answer:"] },
 ]
 
-# WORKING — Neo is thinking or running tools. Footer at tui.go:1077.
+# WORKING — Neo is thinking or running tools. Footer at tui.go:1077. Two
+# co-occurring, front-loaded fragments so text typed into the prompt (e.g. the
+# words "agent is working") does not trip the rule.
 [[rules]]
 id = "footer_working"
 state = "working"
 priority = 800
 region = "bottom_non_empty_lines(3)"
 visible_working = true
-contains = ["agent is working"]
+contains = ["agent is working", "enter disabled"]
 
-# IDLE — the input prompt is awaiting a message. Footer at tui.go:1074-1075.
-# The `not` guard keeps an approval prompt (which shows the idle footer) from
-# reading as idle; the higher-priority blocked rule is the primary guarantee.
+# IDLE — the input prompt is awaiting a message. Footer at tui.go:1074-1075. Two
+# co-occurring fragments, same reason as above. The `not` guard is redundant once
+# the blocked rule wins by priority, but kept as belt-and-suspenders.
 [[rules]]
 id = "footer_idle"
 state = "idle"
 priority = 100
 region = "bottom_non_empty_lines(3)"
 visible_idle = true
-contains = ["enter to send"]
+contains = ["enter to send", "shift+tab plan"]
 not = [
   { contains = ["[y to approve / reason to deny]"] },
   { contains = ["your answer:"] },
